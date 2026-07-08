@@ -1,0 +1,6 @@
+{
+  "name": "교실 속 미술품 경매",
+  "description": "초등학교 5학년 미술 시간에 활용할 수 있는 가상 미술품 경매 게임입니다. 친구들이나 인공지능과 가상 토큰으로 경매 경쟁을 벌이며 세계 명화와 우리나라의 문화재를 흥미롭게 학습합니다.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

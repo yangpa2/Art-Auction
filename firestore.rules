@@ -1,0 +1,31 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net - default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper for validating document IDs
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    // Room schema validation
+    function isValidRoom(data) {
+      return data.id is string
+        && data.status is string
+        && data.hostId is string
+        && data.createdAt is string
+        && data.players is list;
+    }
+
+    // Match rooms collection
+    match /rooms/{roomId} {
+      allow read: if isValidId(roomId);
+      allow create: if isValidId(roomId) && isValidRoom(request.resource.data);
+      allow update: if isValidId(roomId) && isValidRoom(request.resource.data);
+      allow delete: if false;
+    }
+  }
+}

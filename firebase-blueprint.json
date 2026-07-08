@@ -1,0 +1,79 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Room",
+      "description": "An online real-time multiplayer auction room",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "5-character room code"
+        },
+        "status": {
+          "type": "string",
+          "description": "Current status of the auction room (WAITING, INTRO, BIDDING, SOLD, UNSOLD, FINISHED)",
+          "enum": ["WAITING", "INTRO", "BIDDING", "SOLD", "UNSOLD", "FINISHED"]
+        },
+        "hostId": {
+          "type": "string",
+          "description": "The localPlayerId of the host"
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO timestamp of when the room was created"
+        },
+        "settings": {
+          "type": "object",
+          "description": "Game settings chosen by the host"
+        },
+        "currentRound": {
+          "type": "number",
+          "description": "Current active round number"
+        },
+        "players": {
+          "type": "array",
+          "description": "List of players in the room"
+        },
+        "artworks": {
+          "type": "array",
+          "description": "List of artworks to be auctioned"
+        },
+        "currentBid": {
+          "type": "number",
+          "description": "Current highest bid amount"
+        },
+        "highestBidderId": {
+          "type": "string",
+          "description": "ID of the current highest bidder"
+        },
+        "highestBidderName": {
+          "type": "string",
+          "description": "Name of the current highest bidder"
+        },
+        "bidHistory": {
+          "type": "array",
+          "description": "Recent bid logs"
+        },
+        "passedPlayerIds": {
+          "type": "array",
+          "description": "IDs of players who have passed on this round"
+        },
+        "timerEnd": {
+          "type": "number",
+          "description": "Millisecond timestamp of when the bidding timer expires"
+        },
+        "auctioneerDialog": {
+          "type": "string",
+          "description": "Current message/dialog from the virtual auctioneer"
+        }
+      },
+      "required": ["id", "status", "hostId", "createdAt", "players"]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": "Room",
+      "description": "Rooms containing live classroom auction sessions"
+    }
+  }
+}
