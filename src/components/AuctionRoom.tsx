@@ -44,10 +44,12 @@ export default function AuctionRoom({ settings, artworks, initialPlayers, onGame
   // Tie-break state
   const [tiedPlayerIds, setTiedPlayerIds] = useState<string[]>([]);
   const [previousHighestBid, setPreviousHighestBid] = useState<number>(0);
+  const [passedPlayerIds, setPassedPlayerIds] = useState<string[]>([]);
 
   // General auction parameters
   const [currentBid, setCurrentBid] = useState<number>(0); // Displays highest bid on reveal
   const [highestBidderId, setHighestBidderId] = useState<string | null>(null);
+  const [highestBidderName, setHighestBidderName] = useState<string | null>(null);
   const [bidHistory, setBidHistory] = useState<BidHistory[]>([]);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [timerEnd, setTimerEnd] = useState<number | null>(null);
@@ -127,6 +129,8 @@ export default function AuctionRoom({ settings, artworks, initialPlayers, onGame
       setAuctionStatus(data.status || 'ROUND_START');
       setCurrentBid(data.currentBid || 0);
       setHighestBidderId(data.highestBidderId || null);
+      setHighestBidderName(data.highestBidderName || null);
+      setPassedPlayerIds(data.passedPlayerIds || []);
       setBidHistory(data.bidHistory || []);
       setTimerEnd(data.timerEnd || null);
       setAuctioneerDialog(data.auctioneerDialog || '');
@@ -163,7 +167,7 @@ export default function AuctionRoom({ settings, artworks, initialPlayers, onGame
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [isOnline, timerEnd, settings.isHost, auctionStatus, submittedBids]);
+  }, [isOnline, timerEnd, settings.isHost]);
 
   // Current active artwork being auctioned
   const currentArtwork = roundArtworks[currentArtworkIndex] || artworks[0];
@@ -178,233 +182,350 @@ export default function AuctionRoom({ settings, artworks, initialPlayers, onGame
     if (isOnline) {
       if (!settings.isHost || !settings.roomId) return;
       const roomRef = doc(db, 'rooms', settings.roomId);
-      const duration = settings.roundDuration || 90;
+      const duration = 15; // Initial 15 seconds to bid
       
       try {
         await updateDoc(roomRef, {
           status: 'BIDDING',
-          submittedBids: {},
-          tiedPlayerIds: [],
-          previousHighestBid: 0,
           currentBid: 0,
           highestBidderId: null,
+          highestBidderName: null,
+          bidHistory: [],
+          passedPlayerIds: [],
           timerEnd: Date.now() + duration * 1000,
-          auctioneerDialog: `[${currentArtwork.title}]의 비밀 동시 입찰이 시작되었습니다! 여러분의 한도 자금 내에서 신중하게 토큰을 정해 비밀리에 제출하세요! (제한시간 ${duration}초)`
+          auctioneerDialog: `[${currentArtwork.title}]의 실시간 공개경쟁 경매가 시작되었습니다! 감정가는 ${currentArtwork.estimatedValue} 토큰입니다. 원하는 만큼 호가를 불러 입찰해 보세요. (제한시간 15초)`
         });
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `rooms/${settings.roomId}`);
       }
     } else {
-      setSubmittedBids({});
-      setTiedPlayerIds([]);
-      setPreviousHighestBid(0);
-      setChosenBidValue(0);
+      setPassedPlayerIds([]);
+      setBidHistory([]);
+      setCurrentBid(0);
+      setHighestBidderId(null);
+      setHighestBidderName(null);
       setAuctionStatus('BIDDING');
-      setAuctioneerDialog(`[${currentArtwork.title}]의 비밀 동시 입찰이 시작되었습니다! 다른 사람이 보지 않게 금액을 정해 손에 쥐어(입력) 주세요.`);
 
       if (settings.isVSMode) {
-        // Human player turn starts
+        setCountdown(12); // Initial 12 seconds
+        setAuctioneerDialog(`[${currentArtwork.title}]의 실시간 공개경쟁 경매가 개시되었습니다! 감정가는 ${currentArtwork.estimatedValue} 토큰입니다. "+1 토큰 추가 입찰" 버튼을 눌러 인공지능 친구들과 실시간으로 경쟁해 보세요! (제한시간 12초)`);
+        
         const human = players.find(p => !p.isAI && !p.isBankrupt);
         if (human) {
           setOfflineTurnPlayerId(human.id);
         }
       } else {
-        // Pass and play mode: start with first active player
+        // Pass and play mode: turn-based open bidding round!
         const active = getActiveBidders();
         if (active.length > 0) {
           setOfflineTurnPlayerId(active[0].id);
-          setShowPrivacyScreen(true);
+          setAuctioneerDialog(`[${currentArtwork.title}]의 공개경쟁 경매가 시작되었습니다! [${active[0].name}]님부터 차례대로 "추가 입찰(+1)"을 하거나 "기권(패스)"을 선택하세요.`);
         }
       }
     }
   };
 
-  // Generate intelligent AI bids simultaneously
-  const generateAIBids = (currentTiedIds?: string[], prevHighestBid: number = 0): Record<string, number> => {
-    const aiBids: Record<string, number> = {};
-    const activeAIs = players.filter(p => p.isAI && !p.isBankrupt && p.tokens > 0);
-
-    activeAIs.forEach(ai => {
-      // If tie-break is running, check if this AI is actually in the tie
-      if (currentTiedIds && currentTiedIds.length > 0 && !currentTiedIds.includes(ai.id)) {
-        return; // Spectating
-      }
-
-      const isTieBreak = currentTiedIds && currentTiedIds.length > 0;
-      const estValue = currentArtwork.estimatedValue;
-      let minBid = isTieBreak ? prevHighestBid + 1 : 0;
-      
-      if (minBid > ai.tokens) {
-        aiBids[ai.id] = 0; // AI passes because it cannot afford the minimum raise
-        return;
-      }
-
-      // Base willingness depends on personality
-      let maxWillingness = estValue;
-      switch (ai.aiPersonality) {
-        case 'AGGRESSIVE':
-          maxWillingness = estValue * 1.35;
-          break;
-        case 'CAUTIOUS':
-          maxWillingness = estValue * 0.8;
-          break;
-        case 'ART_LOVER':
-          const isFav = ['인상주의', '후기 인상주의', '야수주의', '초현실주의', '추상주의', '팝 아트', '대지 미술', '비디오 아트'].indexOf(currentArtwork.category) % 2 === 0;
-          maxWillingness = isFav ? estValue * 1.25 : estValue * 0.85;
-          break;
-        case 'GREEDY':
-          maxWillingness = estValue * 1.05;
-          break;
-      }
-
-      // Adjust max willingness down to remaining tokens
-      maxWillingness = Math.min(maxWillingness, ai.tokens);
-
-      if (maxWillingness < minBid) {
-        aiBids[ai.id] = 0; // AI passes
-      } else {
-        // Randomize bidding between minBid and maxWillingness
-        const bidRange = maxWillingness - minBid;
-        const bid = minBid + Math.floor(Math.random() * (bidRange + 1));
-        aiBids[ai.id] = bid;
-      }
-    });
-
-    return aiBids;
-  };
-
-  // Submit offline bid (VS AI or Pass & Play)
-  const submitOfflineBid = (bidVal: number) => {
-    const updatedBids = { ...submittedBids, [offlineTurnPlayerId]: bidVal };
-    setSubmittedBids(updatedBids);
-
-    if (settings.isVSMode) {
-      // VS AI: Human submitted. Generate all AI bids simultaneously and reveal!
-      const aiBids = generateAIBids(tiedPlayerIds.length > 0 ? tiedPlayerIds : undefined, previousHighestBid);
-      const allBids = { ...updatedBids, ...aiBids };
-      setSubmittedBids(allBids);
-      resolveBidsLocally(allBids);
-    } else {
-      // Pass & Play: Move to the next player's secret turn
-      const activeBidders = getActiveBidders();
-      const tiedBidders = tiedPlayerIds.length > 0 ? activeBidders.filter(p => tiedPlayerIds.includes(p.id)) : activeBidders;
-      
-      const currentIdx = tiedBidders.findIndex(p => p.id === offlineTurnPlayerId);
-      const nextPlayer = tiedBidders[currentIdx + 1];
-
-      if (nextPlayer) {
-        setOfflineTurnPlayerId(nextPlayer.id);
-        setChosenBidValue(0);
-        setShowPrivacyScreen(true);
-      } else {
-        // All human players submitted! Reveal!
-        resolveBidsLocally(updatedBids);
-      }
-    }
-  };
-
-  // Resolve bids locally (Offline)
-  const resolveBidsLocally = (bids: Record<string, number>) => {
-    const activeBidders = getActiveBidders();
-    const participatingPlayers = tiedPlayerIds.length > 0 
-      ? activeBidders.filter(p => tiedPlayerIds.includes(p.id))
-      : activeBidders;
-
-    // Filter down to valid bids (> 0 or must be strictly > previousHighestBid if tiebreak)
-    const validBids = participatingPlayers.map(p => {
-      const bid = bids[p.id] || 0;
-      const isValid = tiedPlayerIds.length > 0 ? bid > previousHighestBid : bid > 0;
-      return {
-        playerId: p.id,
-        name: p.name,
-        amount: isValid ? bid : 0
-      };
-    });
-
-    const highestBidAmt = Math.max(...validBids.map(b => b.amount));
-
-    // Case 1: No bids at all (All pass or failed to raise in tie break)
-    if (highestBidAmt === 0) {
-      if (tiedPlayerIds.length > 0) {
-        setAuctionStatus('UNSOLD');
-        setAuctioneerDialog(`재경매 고착 상태! 동점 플레이어 모두가 더 높은 호가를 제시하지 못해, 명화 [${currentArtwork.title}]은 은행 금고로 회수 처리되었습니다.`);
-      } else {
-        setAuctionStatus('UNSOLD');
-        setAuctioneerDialog(`유찰 완료! 어떤 플레이어도 입찰하지 않아, 명화 [${currentArtwork.title}]은 미술관 수장고로 반납되었습니다.`);
-      }
+  // --- Offline Bidding Real-Time Timer (VS_AI mode) ---
+  useEffect(() => {
+    if (isOnline || !settings.isVSMode || auctionStatus !== 'BIDDING') {
       return;
     }
 
-    // Identify who bid the highest
-    const highestBidders = validBids.filter(b => b.amount === highestBidAmt);
+    const timer = setInterval(() => {
+      setCountdown(prev => {
+        if (prev === null) return 12;
+        if (prev <= 1) {
+          clearInterval(timer);
+          resolveOfflineOpenBids();
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
 
-    if (highestBidders.length === 1) {
-      // Winner found!
-      const winnerId = highestBidders[0].playerId;
-      const winnerName = highestBidders[0].name;
+    return () => clearInterval(timer);
+  }, [auctionStatus, currentBid, highestBidderId, players, isOnline, settings.isVSMode]);
+
+  // --- AI Bidding Engine (VS_AI mode) ---
+  useEffect(() => {
+    if (isOnline || !settings.isVSMode || auctionStatus !== 'BIDDING') return;
+
+    const aiInterval = setInterval(() => {
+      if (countdown !== null && countdown <= 0) return;
+
+      // Filter eligible AIs who can bid currentBid + 1, are not bankrupt, and are NOT already the highest bidder
+      const activeAIs = players.filter(p => p.isAI && !p.isBankrupt && p.tokens > currentBid && p.id !== highestBidderId);
+      if (activeAIs.length === 0) return;
+
+      // Pick a random AI to think
+      const ai = activeAIs[Math.floor(Math.random() * activeAIs.length)];
+      
+      const estValue = currentArtwork.estimatedValue;
+      let maxWillingness = estValue;
+      switch (ai.aiPersonality) {
+        case 'AGGRESSIVE':
+          maxWillingness = estValue * 1.45;
+          break;
+        case 'CAUTIOUS':
+          maxWillingness = estValue * 0.85;
+          break;
+        case 'ART_LOVER':
+          const isFav = ['인상주의', '후기 인상주의', '야수주의', '초현실주의', '추상주의', '팝 아트', '대지 미술', '비디오 아트'].indexOf(currentArtwork.category) % 2 === 0;
+          maxWillingness = isFav ? estValue * 1.35 : estValue * 0.9;
+          break;
+        case 'GREEDY':
+          maxWillingness = estValue * 1.15;
+          break;
+      }
+      maxWillingness = Math.min(maxWillingness, ai.tokens);
+
+      const nextBid = currentBid + 1;
+
+      if (nextBid <= maxWillingness) {
+        let bidChance = 0.5;
+        if (ai.aiPersonality === 'AGGRESSIVE') bidChance = 0.75;
+        if (ai.aiPersonality === 'CAUTIOUS') bidChance = 0.35;
+        if (ai.aiPersonality === 'ART_LOVER') bidChance = 0.6;
+        if (ai.aiPersonality === 'GREEDY') {
+          // Sneaky greedy bid when timer is low
+          bidChance = (countdown !== null && countdown <= 5) ? 0.85 : 0.25;
+        }
+
+        if (Math.random() < bidChance) {
+          setCurrentBid(nextBid);
+          setHighestBidderId(ai.id);
+          setHighestBidderName(ai.name);
+          setCountdown(8); // reset countdown to 8 seconds
+
+          const newBidRecord: BidHistory = {
+            playerId: ai.id,
+            playerName: ai.name,
+            amount: nextBid,
+            timestamp: Date.now()
+          };
+          setBidHistory(prev => [newBidRecord, ...prev]);
+
+          let quote = '';
+          if (ai.aiPersonality === 'AGGRESSIVE') {
+            quote = `🦁 ${ai.name}: "망설이지 않겠어요! 제가 ${nextBid} 토큰을 부릅니다!"`;
+          } else if (ai.aiPersonality === 'CAUTIOUS') {
+            quote = `🦉 ${ai.name}: "이 가격까진 아직 괜찮습니다. ${nextBid} 토큰."`;
+          } else if (ai.aiPersonality === 'ART_LOVER') {
+            quote = `🦄 ${ai.name}: "정말 좋아하는 화풍이군요! 놓칠 수 없어 ${nextBid} 토큰!"`;
+          } else {
+            quote = `🦊 ${ai.name}: "제가 가로채 볼까요? ${nextBid} 토큰."`;
+          }
+          setAuctioneerDialog(quote);
+        }
+      }
+    }, 2000); // AI bids every 2 seconds
+
+    return () => clearInterval(aiInterval);
+  }, [auctionStatus, currentBid, highestBidderId, countdown, players, currentArtwork, isOnline, settings.isVSMode]);
+
+  // Handle VS AI player bid action
+  const handleVSPlayerBid = () => {
+    const human = players.find(p => !p.isAI && !p.isBankrupt);
+    if (!human) return;
+    const nextBid = currentBid + 1;
+    if (human.tokens < nextBid) {
+      alert("토큰이 부족하여 입찰할 수 없습니다!");
+      return;
+    }
+    
+    setCurrentBid(nextBid);
+    setHighestBidderId(human.id);
+    setHighestBidderName(human.name);
+    setCountdown(8); // Reset timer to 8 seconds
+    
+    const newBidRecord: BidHistory = {
+      playerId: human.id,
+      playerName: human.name,
+      amount: nextBid,
+      timestamp: Date.now()
+    };
+    setBidHistory(prev => [newBidRecord, ...prev]);
+    setAuctioneerDialog(`🎒 ${human.name} 컬렉터님이 ${nextBid} 토큰으로 호가를 불렀습니다! 더 높은 금액을 부르실 분 계십니까?`);
+  };
+
+  // Resolve VS AI bidding when timer runs out
+  const resolveOfflineOpenBids = () => {
+    if (highestBidderId) {
+      const winner = players.find(p => p.id === highestBidderId);
+      if (!winner) return;
 
       const updatedPlayers = players.map(p => {
-        if (p.id === winnerId) {
-          const remTokens = p.tokens - highestBidAmt;
+        if (p.id === highestBidderId) {
+          const remTokens = p.tokens - currentBid;
           return {
             ...p,
             tokens: remTokens,
             isBankrupt: remTokens <= 0,
-            collectedArtworks: [...p.collectedArtworks, { artwork: currentArtwork, boughtPrice: highestBidAmt }]
+            collectedArtworks: [...p.collectedArtworks, { artwork: currentArtwork, boughtPrice: currentBid }]
           };
         }
         return p;
       });
 
       setPlayers(updatedPlayers);
-      setCurrentBid(highestBidAmt);
-      setHighestBidderId(winnerId);
       setAuctionStatus('SOLD');
-      setAuctioneerDialog(`탕! 탕! 탕! 최종 낙찰! 🎉 [${currentArtwork.title}]은 ${highestBidAmt} 토큰에 ${winnerName}님에게 기쁘게 낙찰되었습니다!`);
-      
-      // Update bid history for display
-      setBidHistory([
-        { playerId: winnerId, playerName: winnerName, amount: highestBidAmt, timestamp: Date.now() }
-      ]);
+      setAuctioneerDialog(`탕! 탕! 탕! 최종 낙찰! 🎉 명작 [${currentArtwork.title}]은 ${currentBid} 토큰에 ${winner.name}님에게 낙찰되었습니다! 축하합니다!`);
     } else {
-      // Still tied! Re-auction (Tie-break)
-      const tiedIds = highestBidders.map(b => b.playerId);
-      const tiedNames = highestBidders.map(b => b.name).join(', ');
-
-      setTiedPlayerIds(tiedIds);
-      setPreviousHighestBid(highestBidAmt);
-      setSubmittedBids({});
-      setAuctionStatus('TIE_BREAK_COLLECTING');
-      setOfflineTurnPlayerId(tiedIds[0]);
-      setChosenBidValue(0);
-      setAuctioneerDialog(`동점 발생! ${tiedNames}님이 ${highestBidAmt} 토큰으로 공동 1위입니다! 동점자들끼리만 즉시 재경매를 진행합니다. 이번에는 직전 금액보다 더 높은 금액(최소 ${highestBidAmt + 1}개)을 제시해 주셔야 합니다.`);
-
-      if (!settings.isVSMode) {
-        setShowPrivacyScreen(true);
-      }
+      setAuctionStatus('UNSOLD');
+      setAuctioneerDialog(`유찰 완료! 아무도 입찰하지 않아, 명화 [${currentArtwork.title}]은 미술관 수장고로 반납되었습니다.`);
     }
   };
 
-  // Submit online bid to Firebase Firestore
-  const handleOnlineBidSubmit = async (bidVal: number) => {
+  // Pass & Play (Offline Multi-Player) Turn Action
+  const handlePassAndPlayBid = (isPass: boolean) => {
+    const eligibleBidders = players.filter(p => !p.isBankrupt && p.tokens > 0);
+    
+    let newPassed = [...passedPlayerIds];
+    let newHighestBidderId = highestBidderId;
+    let newHighestBidderName = highestBidderName;
+    let newBidVal = currentBid;
+
+    if (isPass) {
+      newPassed.push(offlineTurnPlayerId);
+      setPassedPlayerIds(newPassed);
+    } else {
+      const nextBidAmt = currentBid + 1;
+      const bidder = players.find(p => p.id === offlineTurnPlayerId);
+      if (!bidder || bidder.tokens < nextBidAmt) {
+        alert("토큰이 부족하여 입찰할 수 없습니다!");
+        return;
+      }
+      newBidVal = nextBidAmt;
+      newHighestBidderId = bidder.id;
+      newHighestBidderName = bidder.name;
+
+      setCurrentBid(newBidVal);
+      setHighestBidderId(newHighestBidderId);
+      setHighestBidderName(newHighestBidderName);
+
+      const newBidRecord: BidHistory = {
+        playerId: bidder.id,
+        playerName: bidder.name,
+        amount: newBidVal,
+        timestamp: Date.now()
+      };
+      setBidHistory(prev => [newBidRecord, ...prev]);
+    }
+
+    const remainingBidders = eligibleBidders.filter(p => !newPassed.includes(p.id));
+
+    // Case 1: Everyone has passed
+    if (remainingBidders.length === 0) {
+      if (newHighestBidderId) {
+        resolvePassAndPlayWinner(newHighestBidderId, newBidVal);
+      } else {
+        setAuctionStatus('UNSOLD');
+        setAuctioneerDialog(`유찰 완료! 아무도 입찰하지 않아, 명화 [${currentArtwork.title}]은 미술관 수장고로 반납되었습니다.`);
+      }
+      return;
+    }
+
+    // Case 2: Only one bidder left who hasn't passed, and they are already the highest bidder!
+    if (remainingBidders.length === 1 && newHighestBidderId === remainingBidders[0].id) {
+      resolvePassAndPlayWinner(newHighestBidderId, newBidVal);
+      return;
+    }
+
+    // Move to next player in pass & play rotation
+    const currentIdx = eligibleBidders.findIndex(p => p.id === offlineTurnPlayerId);
+    let nextIdx = (currentIdx + 1) % eligibleBidders.length;
+    
+    let foundNext = false;
+    for (let i = 0; i < eligibleBidders.length; i++) {
+      const p = eligibleBidders[nextIdx];
+      if (!newPassed.includes(p.id)) {
+        setOfflineTurnPlayerId(p.id);
+        foundNext = true;
+        break;
+      }
+      nextIdx = (nextIdx + 1) % eligibleBidders.length;
+    }
+
+    if (!foundNext) {
+      if (newHighestBidderId) {
+        resolvePassAndPlayWinner(newHighestBidderId, newBidVal);
+      } else {
+        setAuctionStatus('UNSOLD');
+        setAuctioneerDialog(`유찰 완료! 아무도 입찰하지 않아, 명화 [${currentArtwork.title}]은 미술관 수장고로 반납되었습니다.`);
+      }
+    } else {
+      const nextPlayer = players.find(p => p.id === eligibleBidders[nextIdx].id);
+      setAuctioneerDialog(`[${nextPlayer?.name}]님의 입찰 차례입니다. 현재 최고가: ${newBidVal} 토큰 (입찰자: ${newHighestBidderName || '없음'})`);
+    }
+  };
+
+  const resolvePassAndPlayWinner = (winnerId: string, winPrice: number) => {
+    const winner = players.find(p => p.id === winnerId);
+    if (!winner) return;
+
+    const updatedPlayers = players.map(p => {
+      if (p.id === winnerId) {
+        const remTokens = p.tokens - winPrice;
+        return {
+          ...p,
+          tokens: remTokens,
+          isBankrupt: remTokens <= 0,
+          collectedArtworks: [...p.collectedArtworks, { artwork: currentArtwork, boughtPrice: winPrice }]
+        };
+      }
+      return p;
+    });
+
+    setPlayers(updatedPlayers);
+    setAuctionStatus('SOLD');
+    setAuctioneerDialog(`탕! 탕! 탕! 최종 낙찰! 🎉 [${currentArtwork.title}]은 ${winPrice} 토큰에 ${winner.name}님에게 기쁘게 낙찰되었습니다!`);
+  };
+
+  // Submit online open bid to Firebase Firestore (Transaction-safe)
+  const handleOnlineOpenBid = async (raiseAmount: number) => {
     if (!settings.roomId || !settings.localPlayerId) return;
     setIsProcessing(true);
-
+    const roomRef = doc(db, 'rooms', settings.roomId);
     try {
-      const roomRef = doc(db, 'rooms', settings.roomId);
-      await updateDoc(roomRef, {
-        [`submittedBids.${settings.localPlayerId}`]: bidVal
+      await runTransaction(db, async (transaction) => {
+        const roomDoc = await transaction.get(roomRef);
+        if (!roomDoc.exists()) return;
+        const data = roomDoc.data();
+        const currentBidVal = data.currentBid || 0;
+        const nextBid = currentBidVal + raiseAmount;
+        
+        const localPlayer = data.players.find((p: any) => p.id === settings.localPlayerId);
+        if (!localPlayer) throw new Error("플레이어를 찾을 수 없습니다.");
+        if (localPlayer.isBankrupt || localPlayer.tokens < nextBid) {
+          throw new Error("토큰이 부족합니다.");
+        }
+
+        const newBidRecord = {
+          playerId: localPlayer.id,
+          playerName: localPlayer.name,
+          amount: nextBid,
+          timestamp: Date.now()
+        };
+        const updatedHistory = [newBidRecord, ...(data.bidHistory || [])].slice(0, 10);
+
+        transaction.update(roomRef, {
+          currentBid: nextBid,
+          highestBidderId: localPlayer.id,
+          highestBidderName: localPlayer.name,
+          bidHistory: updatedHistory,
+          timerEnd: Date.now() + 8000, // extend countdown by 8 seconds from now
+          auctioneerDialog: `앗! ${localPlayer.name} 컬렉터가 ${nextBid} 토큰을 불렀습니다! 더 높이 부르실 분 없으십니까?`
+        });
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      alert('비밀 입찰 제출에 실패했습니다. 다시 시도해 주세요.');
+      alert(err.message || '입찰에 실패했습니다.');
     } finally {
-      setIsProcessing(true);
       setIsProcessing(false);
     }
   };
 
-  // Resolve online bids (Host Only)
+  // Resolve online bids when timer ends (Host Only)
   const resolveOnlineBids = async () => {
     if (!settings.roomId || !settings.isHost) return;
 
@@ -416,55 +537,20 @@ export default function AuctionRoom({ settings, artworks, initialPlayers, onGame
         if (!roomDoc.exists()) return;
 
         const data = roomDoc.data();
-        const activeBidders = data.players.filter((p: any) => !p.isBankrupt && p.tokens > 0);
-        const participatingPlayers = data.tiedPlayerIds && data.tiedPlayerIds.length > 0
-          ? activeBidders.filter((p: any) => data.tiedPlayerIds.includes(p.id))
-          : activeBidders;
+        const winnerId = data.highestBidderId;
+        const winnerName = data.highestBidderName;
+        const winPrice = data.currentBid || 0;
 
-        // Collect bids. Anyone who didn't submit gets 0
-        const bids = data.submittedBids || {};
-        const isTieBreak = data.tiedPlayerIds && data.tiedPlayerIds.length > 0;
-        const prevHighest = data.previousHighestBid || 0;
-
-        const validBids = participatingPlayers.map((p: any) => {
-          const bid = bids[p.id] || 0;
-          const isValid = isTieBreak ? bid > prevHighest : bid > 0;
-          return {
-            playerId: p.id,
-            name: p.name,
-            amount: isValid ? bid : 0
-          };
-        });
-
-        const highestBidAmt = Math.max(...validBids.map(b => b.amount));
-
-        if (highestBidAmt === 0) {
-          // Unsold
-          transaction.update(roomRef, {
-            status: isTieBreak ? 'UNSOLD' : 'UNSOLD',
-            timerEnd: null,
-            auctioneerDialog: isTieBreak 
-              ? `재경매 고착 상태 발생! 전원 패스하여 [${currentArtwork.title}]은 수장고로 환수 처리되었습니다.` 
-              : `아무도 입찰하지 않아 명화 [${currentArtwork.title}]은 유찰 처리되어 은행으로 돌아갔습니다.`
-          });
-          return;
-        }
-
-        const highestBidders = validBids.filter(b => b.amount === highestBidAmt);
-
-        if (highestBidders.length === 1) {
-          // Winner found
-          const winnerId = highestBidders[0].playerId;
-          const winnerName = highestBidders[0].name;
-
+        if (winnerId) {
+          // Deduct from winner
           const updatedPlayers = data.players.map((p: any) => {
             if (p.id === winnerId) {
-              const rem = p.tokens - highestBidAmt;
+              const rem = p.tokens - winPrice;
               return {
                 ...p,
                 tokens: rem,
                 isBankrupt: rem <= 0,
-                collectedArtworks: [...p.collectedArtworks, { artwork: currentArtwork, boughtPrice: highestBidAmt }]
+                collectedArtworks: [...p.collectedArtworks, { artwork: currentArtwork, boughtPrice: winPrice }]
               };
             }
             return p;
@@ -473,24 +559,15 @@ export default function AuctionRoom({ settings, artworks, initialPlayers, onGame
           transaction.update(roomRef, {
             players: updatedPlayers,
             status: 'SOLD',
-            currentBid: highestBidAmt,
-            highestBidderId: winnerId,
             timerEnd: null,
-            bidHistory: [{ playerId: winnerId, playerName: winnerName, amount: highestBidAmt, timestamp: Date.now() }],
-            auctioneerDialog: `탕! 탕! 탕! 최종 낙찰 완료! 🎉 [${currentArtwork.title}]은 ${highestBidAmt} 토큰에 ${winnerName}님에게 낙찰 완료되었습니다!`
+            auctioneerDialog: `탕! 탕! 탕! 최종 낙찰 완료! 🎉 [${currentArtwork.title}]은 ${winPrice} 토큰에 ${winnerName}님에게 낙찰 완료되었습니다!`
           });
         } else {
-          // Still tied! Re-auction
-          const tiedIds = highestBidders.map(b => b.playerId);
-          const tiedNames = highestBidders.map(b => b.name).join(', ');
-
+          // Unsold
           transaction.update(roomRef, {
-            status: 'TIE_BREAK_COLLECTING',
-            tiedPlayerIds: tiedIds,
-            previousHighestBid: highestBidAmt,
-            submittedBids: {},
-            timerEnd: Date.now() + (settings.roundDuration || 90) * 1000,
-            auctioneerDialog: `동점 발생! ${tiedNames}님이 ${highestBidAmt} 토큰으로 공동 1위입니다! 동점자들끼리 즉시 재경매를 시작합니다. 최소 ${highestBidAmt + 1}개 이상을 제시해 주세요!`
+            status: 'UNSOLD',
+            timerEnd: null,
+            auctioneerDialog: `아무도 입찰하지 않아 명화 [${currentArtwork.title}]은 유찰 처리되어 미술관 수장고로 환수되었습니다.`
           });
         }
       });
@@ -1011,7 +1088,7 @@ export default function AuctionRoom({ settings, artworks, initialPlayers, onGame
                 {currentActivePlayer ? (
                   <div className="space-y-4">
                     {/* Token display */}
-                    <div className="flex items-center justify-between bg-white/20 px-3 py-2 rounded-xl border-2 border-[#2D3436]">
+                    <div className="flex items-center justify-between bg-[#2D3436]/40 px-3 py-2 rounded-xl border-2 border-[#2D3436]">
                       <span className="text-xs text-white font-black flex items-center gap-1">
                         👛 내 보유 토큰 한도
                       </span>
@@ -1021,12 +1098,12 @@ export default function AuctionRoom({ settings, artworks, initialPlayers, onGame
                     </div>
 
                     {isSpectatingTieBreak ? (
-                      /* If I am not part of the tie-break, I must wait */
+                      /* Spectating mode if applicable */
                       <div className="p-4 bg-white/10 rounded-2xl text-center text-xs font-black text-white space-y-2">
                         <Lock size={20} className="mx-auto text-[#FFD93D]" />
-                        <p>[재경매 관전 모드]</p>
+                        <p>[관전 모드]</p>
                         <p className="text-[10px] text-white/80 leading-normal">
-                          동점자가 아니기 때문에 이번 재경매에는 참가할 수 없습니다. 다른 동점 친구들이 더 높은 비밀 금액을 적어내는 것을 함께 지켜보세요!
+                          이번 경매 참가 조건에서 제외되어 대기 중입니다. 다른 컬렉터들의 실시간 호가를 지켜보세요!
                         </p>
                       </div>
                     ) : currentActivePlayer.isBankrupt || currentActivePlayer.tokens <= 0 ? (
@@ -1047,95 +1124,138 @@ export default function AuctionRoom({ settings, artworks, initialPlayers, onGame
                         ) : (
                           <p className="text-[10px] text-white/80 font-bold">이미 선생님 구조 찬스를 받으셨습니다.</p>
                         )}
-
-                        <button
-                          onClick={() => {
-                            if (isOnline) {
-                              handleOnlineBidSubmit(0);
-                            } else {
-                              submitOfflineBid(0);
-                            }
-                          }}
-                          className="w-full bg-[#2D3436] hover:bg-black text-white font-black text-xs py-2 rounded-xl transition-all cursor-pointer border border-stone-800"
-                        >
-                          입찰 패스하기 (0개 제출)
-                        </button>
-                      </div>
-                    ) : isMyBidSubmitted ? (
-                      /* Already submitted secret bid, waiting for others */
-                      <div className="text-center py-6 text-white font-black text-xs space-y-3 bg-white/10 rounded-2xl p-3 border-2 border-[#2D3436]">
-                        <CheckCircle size={24} className="mx-auto text-[#FFD93D] animate-pulse" />
-                        <p>비밀 입찰 등록 완료!</p>
-                        <p className="text-[10px] text-white/85">
-                          {isOnline 
-                            ? '다른 친구들의 비밀 입찰이 모두 모일 때까지 기다리고 있습니다...' 
-                            : '나머지 친구들이 비밀 입찰을 모두 제출하면 개봉됩니다.'}
-                        </p>
                       </div>
                     ) : (
-                      /* Let user select and submit bid */
-                      <div className="space-y-3.5">
-                        <div>
-                          <label className="block text-[10px] font-black text-white/95 mb-2 flex justify-between">
-                            <span>손에 쥘 비밀 토큰 수 (비밀 입찰)</span>
-                            <span className="text-[#FFD93D] font-black font-mono">제시 가능: 0 ~ {currentActivePlayer.tokens}개</span>
-                          </label>
+                      /* Active Bidding Area */
+                      <div className="space-y-4">
+                        {/* Live Price Board */}
+                        <div className="bg-[#2D3436] p-4 rounded-2xl border-2 border-[#2D3436] text-center space-y-2 relative overflow-hidden">
+                          <div className="absolute top-1 right-2 flex items-center gap-1">
+                            <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
+                            <span className="text-[8px] font-mono font-black text-red-400">LIVE BOARD</span>
+                          </div>
+                          
+                          <p className="text-[10px] text-gray-400 font-black tracking-widest uppercase">현재 최고 입찰 호가</p>
+                          <div className="text-3xl font-black font-mono text-[#FFD93D] animate-bounce">
+                            {currentBid} <span className="text-sm">토큰</span>
+                          </div>
 
-                          <div className="flex items-center gap-3 bg-white/10 p-3 rounded-2xl border-2 border-[#2D3436]">
-                            <input
-                              type="range"
-                              min={0}
-                              max={currentActivePlayer.tokens}
-                              step={1}
-                              value={chosenBidValue}
-                              onChange={(e) => {
-                                const val = parseInt(e.target.value) || 0;
-                                setChosenBidValue(val);
-                              }}
-                              className="flex-1 accent-[#FFD93D] h-2 bg-stone-300 rounded-lg cursor-pointer"
-                            />
-                            <div className="w-16 text-center shrink-0">
-                              <span className="font-mono font-black text-[#FFD93D] text-lg bg-[#2D3436] px-2.5 py-1 rounded-xl border border-stone-800">
-                                {chosenBidValue}
+                          <div className="text-[11px] font-bold text-white/95 flex items-center justify-center gap-1.5 bg-white/5 py-1 rounded-lg">
+                            <span>👑 최고가 응찰자:</span>
+                            {highestBidderId ? (
+                              <span className="text-[#4ECDC4] font-black underline decoration-[#FFE66D] underline-offset-2 shrink-0">
+                                {highestBidderName || players.find(p => p.id === highestBidderId)?.name}
                               </span>
-                            </div>
+                            ) : (
+                              <span className="text-gray-400 italic">아직 없음 🏳️</span>
+                            )}
                           </div>
                         </div>
 
-                        {/* Minimum bid validation label in tiebreaks */}
-                        {tiedPlayerIds.length > 0 && chosenBidValue > 0 && chosenBidValue <= previousHighestBid && (
-                          <p className="text-[10px] text-red-100 font-bold text-center animate-pulse">
-                            ⚠️ 동점 재경매에서는 직전 제시액({previousHighestBid})보다 많은 토큰(최소 {previousHighestBid + 1}개)을 적어야 합니다! (아니면 패스/0개 제출해야 함)
-                          </p>
+                        {/* Bidding Actions by Game Mode */}
+                        {settings.gameMode === 'VS_AI' ? (
+                          <div className="space-y-2">
+                            {highestBidderId === currentActivePlayer.id ? (
+                              <div className="bg-emerald-500/20 border border-emerald-500 p-2.5 rounded-xl text-center text-[11px] font-black text-emerald-300">
+                                🎉 현재 회원님이 1순위 낙찰 예정자입니다!
+                              </div>
+                            ) : null}
+
+                            <button
+                              onClick={handleVSPlayerBid}
+                              disabled={currentActivePlayer.tokens < currentBid + 1}
+                              className="w-full bg-[#FFD93D] hover:bg-[#FFE66D] text-[#2D3436] disabled:bg-stone-600 disabled:text-stone-400 disabled:cursor-not-allowed border-4 border-[#2D3436] font-black py-3 rounded-2xl text-xs md:text-sm shadow-[4px_4px_0px_0px_rgba(45,52,54,1)] active:translate-y-1 active:shadow-none transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                            >
+                              🚀 +1 토큰 추가 입찰하기 (총 {currentBid + 1} 토큰 제시)
+                            </button>
+                            <p className="text-[9px] text-white/70 text-center">
+                              * AI 컬렉터들이 입찰할 때마다 남은 시간이 8초로 갱신됩니다! 신속하게 클릭해 보세요!
+                            </p>
+                          </div>
+                        ) : settings.gameMode === 'PASS_AND_PLAY' ? (
+                          <div className="space-y-3.5 bg-white/5 p-3 rounded-2xl border-2 border-dashed border-white/20">
+                            <p className="text-center text-xs font-black text-white">
+                              🚨 현재 입찰 차례: <span className="text-[#FFD93D]">[{currentActivePlayer.name}]님</span>
+                            </p>
+                            
+                            {passedPlayerIds.includes(currentActivePlayer.id) ? (
+                              <div className="p-3 bg-red-500/20 rounded-xl text-center text-[10px] font-black text-red-200">
+                                🏳️ 기권 처리된 상태이므로 입찰 차례가 자동으로 건너뛰어집니다.
+                              </div>
+                            ) : (
+                              <div className="grid grid-cols-2 gap-2.5">
+                                <button
+                                  onClick={() => handlePassAndPlayBid(false)}
+                                  disabled={currentActivePlayer.tokens < currentBid + 1}
+                                  className="bg-[#FFD93D] hover:bg-[#FFE66D] text-[#2D3436] border-2 border-[#2D3436] font-black rounded-xl py-2.5 text-xs shadow-[2px_2px_0px_0px_rgba(45,52,54,1)] active:translate-y-0.5 active:shadow-none transition-all cursor-pointer"
+                                >
+                                  👍 +1 추가 입찰
+                                </button>
+                                <button
+                                  onClick={() => handlePassAndPlayBid(true)}
+                                  className="bg-[#FF6B6B] hover:bg-red-500 text-white border-2 border-[#2D3436] font-black rounded-xl py-2.5 text-xs shadow-[2px_2px_0px_0px_rgba(45,52,54,1)] active:translate-y-0.5 active:shadow-none transition-all cursor-pointer"
+                                >
+                                  🏳️ 이번 경매 기권
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          /* Online Multi-player live bid action */
+                          <div className="space-y-2">
+                            {highestBidderId === settings.localPlayerId ? (
+                              <div className="bg-emerald-500/20 border border-emerald-500 p-2 rounded-xl text-center text-[11px] font-black text-emerald-300">
+                                ✨ 현재 내가 최고 낙찰 후보자 1위입니다!
+                              </div>
+                            ) : null}
+
+                            <div className="grid grid-cols-3 gap-2">
+                              <button
+                                onClick={() => handleOnlineOpenBid(1)}
+                                disabled={isProcessing || currentActivePlayer.tokens < currentBid + 1}
+                                className="bg-[#FFD93D] hover:bg-[#FFE66D] text-[#2D3436] disabled:bg-stone-600 disabled:text-stone-400 font-black rounded-xl py-2.5 text-[11px] border-2 border-[#2D3436] shadow-sm transition-all shrink-0 cursor-pointer"
+                              >
+                                +1 입찰
+                              </button>
+                              <button
+                                onClick={() => handleOnlineOpenBid(2)}
+                                disabled={isProcessing || currentActivePlayer.tokens < currentBid + 2}
+                                className="bg-[#FFA62B] hover:bg-[#ffb54d] text-white disabled:bg-stone-600 disabled:text-stone-400 font-black rounded-xl py-2.5 text-[11px] border-2 border-[#2D3436] shadow-sm transition-all shrink-0 cursor-pointer"
+                              >
+                                +2 입찰
+                              </button>
+                              <button
+                                onClick={() => handleOnlineOpenBid(5)}
+                                disabled={isProcessing || currentActivePlayer.tokens < currentBid + 5}
+                                className="bg-[#FF6B6B] hover:bg-red-500 text-white disabled:bg-stone-600 disabled:text-stone-400 font-black rounded-xl py-2.5 text-[11px] border-2 border-[#2D3436] shadow-sm transition-all shrink-0 cursor-pointer"
+                              >
+                                +5 폭풍입찰
+                              </button>
+                            </div>
+                            <p className="text-[8px] text-white/60 text-center">
+                              * 응찰이 발생할 때마다 타이머는 8초로 연장됩니다!
+                            </p>
+                          </div>
                         )}
 
-                        {/* Bid submission action */}
-                        <div className="pt-1.5 flex gap-2">
-                          <button
-                            onClick={() => {
-                              const isTieBreak = tiedPlayerIds.length > 0;
-                              if (chosenBidValue > 0 && isTieBreak && chosenBidValue <= previousHighestBid) {
-                                alert(`동점 재경매에서는 직전 금액(${previousHighestBid})보다 더 많이 입찰해야 합니다! 포기하려면 0개를 제출하세요.`);
-                                return;
-                              }
-
-                              if (isOnline) {
-                                handleOnlineBidSubmit(chosenBidValue);
-                              } else {
-                                submitOfflineBid(chosenBidValue);
-                              }
-                            }}
-                            className="flex-1 bg-[#FFD93D] hover:bg-[#FFE66D] text-[#2D3436] border-2 border-[#2D3436] font-black rounded-xl py-3 text-xs shadow-[2px_2px_0px_0px_rgba(45,52,54,1)] active:translate-y-0.5 active:shadow-none transition-all cursor-pointer"
-                          >
-                            🔒 {chosenBidValue === 0 ? '기권 등록 (0개)' : `${chosenBidValue}개 토큰 비밀 제출`}
-                          </button>
-                        </div>
+                        {/* Recent Bidding History feed */}
+                        {bidHistory.length > 0 && (
+                          <div className="bg-black/20 p-2.5 rounded-xl border border-white/10 space-y-1 max-h-[100px] overflow-y-auto font-mono text-[9px] text-white/90">
+                            <p className="font-sans font-black text-gray-300 border-b border-white/10 pb-1 mb-1">실시간 응찰 내역 피드</p>
+                            {bidHistory.slice(0, 3).map((hist, index) => (
+                              <div key={index} className="flex justify-between items-center opacity-85 py-0.5">
+                                <span>💬 {hist.playerName}</span>
+                                <span className="font-black text-[#FFD93D]">{hist.amount} 토큰 입찰</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
                 ) : (
                   <div className="text-center py-6 text-white font-black text-xs">
-                    경매 전송 대기 중...
+                    경매 데이터 로딩 중...
                   </div>
                 )}
 
@@ -1146,7 +1266,7 @@ export default function AuctionRoom({ settings, artworks, initialPlayers, onGame
                       onClick={resolveOnlineBids}
                       className="w-full bg-[#FF6B6B] hover:bg-red-500 border-2 border-white py-2 rounded-xl text-xs font-black text-white shadow-md transition-all cursor-pointer"
                     >
-                      ⏱️ 비밀 입찰 개봉/결과 종합하기 (수동 강제 개설)
+                      ⏱️ 입찰 시간 종료 및 수동 낙찰 완료 쾅쾅쾅! 🔨
                     </button>
                   </div>
                 )}
